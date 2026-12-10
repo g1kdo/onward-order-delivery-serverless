@@ -1,0 +1,63 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Events: the order bus with a replay archive, and the operations alarm topic'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  OpsEmail: {Type: String, Default: '', Description: 'Receives alarm emails (empty = no subscription)'}
+
+Conditions:
+  HasOpsEmail: !Not [!Equals [!Ref OpsEmail, '']]
+
+Resources:
+  # Events published here (schemas in libs/common/.../OrderEvents.java):
+  #   onward.orders      OrderPlaced     {orderId, customerId, items[{name, quantity}], address, placedAt}
+  #   onward.deliveries  OrderDelivered  {orderId, deliveredAt}
+  # No email or name is ever put on the bus; customerId is the opaque Cognito user ID.
+  EventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub 'onward-${Environment}-events'
+      Description: 'Order and delivery events; each consumer has its own rule and queue'
+
+  # Every event is kept 30 days so a consumer can be replayed after a bug fix
+  EventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub 'onward-${Environment}-events-archive'
+      SourceArn: !GetAtt EventBus.Arn
+      RetentionDays: 30
+      Description: 'Replay source for every order and delivery event'
+
+  # All alarms (DLQ not empty, function errors) publish here
+  OpsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'onward-${Environment}-ops-alarms' # no aws/sns key: CloudWatch alarms cannot publish to it
+
+  OpsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OpsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudWatchAlarmsFromThisAccount
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref OpsTopic
+            Condition: {StringEquals: {'aws:SourceAccount': !Ref AWS::AccountId}}
+
+  OpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasOpsEmail
+    Properties:
+      TopicArn: !Ref OpsTopic
+      Protocol: email
+      Endpoint: !Ref OpsEmail
+
+Outputs:
+  EventBusName: {Value: !Ref EventBus}
+  EventBusArn: {Value: !GetAtt EventBus.Arn}
+  OpsTopicArn: {Value: !Ref OpsTopic}

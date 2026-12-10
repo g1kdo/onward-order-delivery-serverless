@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Onward – order to doorstep</title>
+    <link rel="stylesheet" href="styles.css">
+    <script type="module" src="js/app.js"></script>
+</head>
+<body>
+<header>
+    <h1>Onward</h1>
+    <span id="who" class="muted"></span>
+    <button id="sign-in" hidden>Sign in</button>
+    <button id="sign-out" class="secondary" hidden>Sign out</button>
+</header>
+
+<main>
+    <p id="message" role="status" hidden></p>
+
+    <section id="welcome" hidden>
+        <h2>Order anything, get it at your door</h2>
+        <p>Sign in with your email or with Google to place an order. Riders use the account Onward created for them.</p>
+    </section>
+
+    <!-- Customers -->
+    <section id="customer" hidden>
+        <h2>Place an order</h2>
+        <form id="order-form" novalidate>
+            <div id="items"></div>
+            <button type="button" id="add-item" class="secondary">Add another item</button>
+            <label>Delivery address
+                <textarea id="address" maxlength="200" rows="2" required></textarea>
+            </label>
+            <button type="submit">Place order</button>
+        </form>
+
+        <h2>My orders</h2>
+        <button id="refresh-orders" class="secondary">Refresh</button>
+        <ul id="orders" class="cards"></ul>
+    </section>
+
+    <!-- Riders -->
+    <section id="rider" hidden>
+        <h2>Open deliveries</h2>
+        <button id="refresh-deliveries" class="secondary">Refresh</button>
+        <ul id="deliveries" class="cards"></ul>
+    </section>
+</main>
+
+<template id="item-row">
+    <div class="item-row">
+        <label>Item <input class="item-name" maxlength="80" required></label>
+        <label>Qty <input class="item-qty" type="number" min="1" max="99" value="1" required></label>
+        <button type="button" class="remove secondary" aria-label="Remove item">✕</button>
+    </div>
+</template>
+</body>
+</html>

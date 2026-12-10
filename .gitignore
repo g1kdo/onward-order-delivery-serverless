@@ -1,0 +1,10 @@
+target/
+.aws-sam/
+build-output/
+*.iml
+.idea/
+.vscode/
+.DS_Store
+web/public/config.json
+.env
+*.pem

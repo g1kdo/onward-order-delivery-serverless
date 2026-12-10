@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - API: one HTTP API with a Cognito JWT authorizer; each service adds its own routes'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  AppUrl: {Type: String, Description: 'Only this origin may call the API from a browser'}
+  Issuer: {Type: String, Description: 'Cognito user pool issuer URL'}
+  AppClientId: {Type: String, Description: 'Tokens must have been issued to this app client'}
+
+Resources:
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub 'onward-${Environment}-api'
+      ProtocolType: HTTP
+      Description: 'Customer and rider API; every route needs a role scope'
+      CorsConfiguration:
+        AllowOrigins: [!Ref AppUrl]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 600
+
+  # Verifies the token signature, expiry, issuer and app client before any function runs;
+  # routes then demand onward/customer or onward/rider, so a wrong-role call gets 403 here.
+  JwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: [$request.header.Authorization]
+      JwtConfiguration:
+        Issuer: !Ref Issuer
+        Audience: [!Ref AppClientId]
+
+  AccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/onward/${Environment}/api-access'
+      RetentionInDays: 14
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 50, ThrottlingRateLimit: 100}
+      AccessLogSettings:
+        DestinationArn: !GetAtt AccessLogs.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","route":"$context.routeKey","status":"$context.status","latencyMs":"$context.responseLatency","user":"$context.authorizer.claims.sub","error":"$context.authorizer.error"}'
+
+Outputs:
+  ApiId: {Value: !Ref HttpApi}
+  AuthorizerId: {Value: !Ref JwtAuthorizer}
+  ApiUrl: {Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'}

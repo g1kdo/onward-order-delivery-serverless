@@ -1,0 +1,67 @@
+name: pipeline
+
+# Two-stage SAM pipeline (the shape `sam pipeline init` generates): test -> build -> deploy test -> deploy prod.
+# Pull requests run test and build only. Prod (eu-central-1) is defined but switched off with PROD_ENABLED.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      - name: Unit tests (validation, roles, photo rules, event mapping)
+        run: mvn -B verify
+      - name: Lint every template
+        run: |
+          for t in template.yaml platform/*/*.yaml services/*/*.yaml web/template.yaml; do
+            sam validate --lint --template "$t" --region eu-west-1
+          done
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      # The functions depend on libs/common, so it must be in the local Maven repository before sam build
+      - name: Install shared library
+        run: mvn -B install -DskipTests
+      - name: Build all nested stacks and functions
+        run: sam build --build-dir build-output
+      - uses: actions/upload-artifact@v4
+        with: {name: sam-build, path: build-output, retention-days: 7}
+
+  deploy-test:
+    needs: build
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/deploy.yaml
+    with: {environment: test, deployment-type: AllAtOnce}
+    secrets: inherit
+    permissions: {id-token: write, contents: read}
+
+  deploy-prod:
+    needs: deploy-test
+    if: github.ref == 'refs/heads/main' && vars.PROD_ENABLED == 'true'
+    uses: ./.github/workflows/deploy.yaml
+    with: {environment: prod, deployment-type: Canary10Percent5Minutes}
+    secrets: inherit
+    permissions: {id-token: write, contents: read}

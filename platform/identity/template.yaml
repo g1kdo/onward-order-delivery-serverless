@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Identity: Cognito user pool, managed login with email or Google, role groups and scopes'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  AppUrl: {Type: String, Description: 'Web app origin, e.g. https://main.d123.amplifyapp.com'}
+  GoogleClientId: {Type: String, Default: '', Description: 'Google OAuth client ID (empty = email sign-in only)'}
+  GoogleSecretName: {Type: String, Default: '', Description: 'Secrets Manager secret holding {"client_secret": "..."}'}
+  SesSandbox: {Type: String, AllowedValues: ['true', 'false']}
+  DeploymentType: {Type: String}
+
+Conditions:
+  HasGoogle: !And [!Not [!Equals [!Ref GoogleClientId, '']], !Not [!Equals [!Ref GoogleSecretName, '']]]
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 5
+    Tracing: Active
+    CodeUri: .
+    AutoPublishAlias: live
+    SnapStart: {ApplyOn: PublishedVersions}
+    DeploymentPreference: {Type: !Ref DeploymentType}
+    LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+    Environment:
+      Variables: {POWERTOOLS_SERVICE_NAME: identity, JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'}
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'onward-${Environment}-users'
+      UserPoolTier: ESSENTIALS # managed login and access-token scopes need Essentials (free under 10,000 users)
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting: {RecoveryMechanisms: [{Name: verified_email, Priority: 1}]}
+      Policies:
+        PasswordPolicy: {MinimumLength: 12, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true,
+                         RequireSymbols: false, TemporaryPasswordValidityDays: 7}
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+        InviteMessageTemplate:
+          EmailSubject: 'Your Onward rider account'
+          EmailMessage: 'Welcome to Onward. Sign in with {username} and the temporary password {####}, then choose your own.'
+      Schema: [{Name: email, AttributeDataType: String, Required: true, Mutable: true}]
+      LambdaConfig:
+        PostConfirmation: !Ref AssignCustomerRoleFunction.Alias
+        PreTokenGenerationConfig: {LambdaArn: !Ref AddRoleScopeFunction.Alias, LambdaVersion: V2_0}
+
+  Domain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Sub 'onward-${Environment}-${AWS::AccountId}'
+      ManagedLoginVersion: 2
+
+  GoogleProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogle
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: !Sub '{{resolve:secretsmanager:${GoogleSecretName}:SecretString:client_secret}}'
+        authorize_scopes: openid email profile
+      AttributeMapping: {email: email, email_verified: email_verified}
+
+  AppClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub 'onward-${Environment}-web'
+      GenerateSecret: false # a browser app cannot keep a secret; PKCE protects the code exchange instead
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email]
+      CallbackURLs: [!Sub '${AppUrl}/']
+      LogoutURLs: [!Sub '${AppUrl}/']
+      SupportedIdentityProviders: !If [HasGoogle, [COGNITO, !Ref GoogleProvider], [COGNITO]]
+      ExplicitAuthFlows: [ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits: {AccessToken: minutes, IdToken: minutes, RefreshToken: days}
+
+  LoginBranding:
+    Type: AWS::Cognito::ManagedLoginBranding
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientId: !Ref AppClient
+      UseCognitoProvidedValues: true
+
+  CustomersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: customers, Description: 'People who sign themselves up'}
+
+  RidersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {UserPoolId: !Ref UserPool, GroupName: riders, Description: 'Only ever filled by the seed-riders custom resource (riders.yaml)'}
+
+  AssignCustomerRoleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-assign-customer-role'
+      Description: 'Post-confirmation: new sign-ups become customers'
+      Handler: com.onward.identity.AssignCustomerRole::handleRequest
+      Environment: {Variables: {SES_SANDBOX: !Ref SesSandbox}}
+
+  AddRoleScopeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-add-role-scope'
+      Description: 'Pre-token V2: adds onward/customer or onward/rider to the access token'
+      Handler: com.onward.identity.AddRoleScope::handleRequest
+
+  # Attached from the policy side, so the pool -> trigger -> role -> pool chain has no cycle
+  AssignCustomerRolePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Add confirmed users to the customers group; start SES verification in the sandbox'
+      Roles: [!Ref AssignCustomerRoleFunctionRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CustomersGroupOnly
+            Effect: Allow
+            Action: cognito-idp:AdminAddUserToGroup
+            Resource: !GetAtt UserPool.Arn
+          - Sid: VerifyCustomerAddress
+            Effect: Allow
+            Action: ses:CreateEmailIdentity
+            Resource: !Sub 'arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+
+  CognitoInvokesAssignCustomerRole:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AssignCustomerRoleFunction.Alias
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  CognitoInvokesAddRoleScope:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AddRoleScopeFunction.Alias
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+Outputs:
+  UserPoolId: {Value: !Ref UserPool}
+  UserPoolArn: {Value: !GetAtt UserPool.Arn}
+  AppClientId: {Value: !Ref AppClient}
+  LoginDomain: {Value: !Sub '${Domain}.auth.${AWS::Region}.amazoncognito.com'}
+  Issuer: {Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'}

@@ -1,0 +1,171 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Onward Logistics - Pipeline resources for one stage (what sam pipeline bootstrap creates, with managed policies and GitHub immutable OIDC subjects)'
+
+# Deployed once per Region from CloudShell (see README). Everything else is deployed by GitHub Actions.
+# Names sit outside onward-<env>-doorstep-*, so the stacks this role deploys can never change these roles.
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  RepoSubject:
+    Type: String
+    Description: 'Immutable OIDC subject prefix, e.g. repo:g1kdo@185706281/onward-order-delivery-serverless@123456789'
+
+Resources:
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'onward-${Environment}-pipeline-artifacts-${AWS::AccountId}'
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption: {ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]}
+      LifecycleConfiguration: {Rules: [{Id: expire-old-builds, Status: Enabled, ExpirationInDays: 30}]}
+
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Sid: TlsOnly, Effect: Deny, Principal: '*', Action: 's3:*', Resource: [!GetAtt ArtifactsBucket.Arn, !Sub '${ArtifactsBucket.Arn}/*'],
+             Condition: {Bool: {'aws:SecureTransport': 'false'}}}
+
+  # ---------- Assumed by the GitHub job of this environment only ----------
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'onward-${Environment}-pipeline-doorstep-role'
+      Path: /service-role/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: !Sub 'arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                'token.actions.githubusercontent.com:aud': sts.amazonaws.com
+                'token.actions.githubusercontent.com:sub': !Sub '${RepoSubject}:environment:${Environment}'
+      ManagedPolicyArns: [!Ref PipelinePolicy]
+
+  PipelinePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Upload artifacts, run change sets on the doorstep stack as the execution role, publish the web app'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Artifacts
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject, s3:ListBucket, s3:GetBucketLocation]
+            Resource: [!GetAtt ArtifactsBucket.Arn, !Sub '${ArtifactsBucket.Arn}/*']
+          - Sid: DoorstepStackChangeSets
+            Effect: Allow
+            Action: [cloudformation:CreateChangeSet, cloudformation:DescribeChangeSet, cloudformation:ExecuteChangeSet,
+                     cloudformation:DeleteChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents,
+                     cloudformation:GetTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStackResources]
+            Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/onward-${Environment}-doorstep/*'
+          - Sid: SamTransforms
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: [!Sub 'arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31',
+                       !Sub 'arn:aws:cloudformation:${AWS::Region}:aws:transform/LanguageExtensions']
+          - Sid: CloudFormationActsAsTheExecutionRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt ExecutionRole.Arn
+            Condition: {StringEquals: {'iam:PassedToService': cloudformation.amazonaws.com}}
+          - Sid: PublishWebApp
+            Effect: Allow
+            Action: [amplify:CreateDeployment, amplify:StartDeployment, amplify:GetJob]
+            Resource: !Sub 'arn:aws:amplify:${AWS::Region}:${AWS::AccountId}:apps/*/branches/main*'
+
+  # ---------- Used by CloudFormation to create the doorstep stacks ----------
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'onward-${Environment}-pipeline-doorstep-cfn-role'
+      Path: /service-role/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: cloudformation.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: [!Ref ServerlessPolicy, !Ref IdentityAndAccessPolicy]
+
+  ServerlessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Functions, API, bus, queues, topics, tables, photo bucket, alarms and CodeDeploy of the doorstep stacks'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OwnNamedResources
+            Effect: Allow
+            Action: ['lambda:*', 'sqs:*', 'sns:*', 'dynamodb:*', 'events:*']
+            Resource:
+              - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:onward-${Environment}-*'
+              - !Sub 'arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:onward-${Environment}-*'
+              - !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:onward-${Environment}-*'
+              - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/onward-${Environment}-*'
+              - !Sub 'arn:aws:events:${AWS::Region}:${AWS::AccountId}:*/onward-${Environment}-*'
+          - Sid: RegionalServicesWithoutNamePrefixes # API IDs, mappings, alarms, log groups, deployments get AWS-chosen names
+            Effect: Allow
+            Action: ['apigateway:*', 'codedeploy:*', 'cloudwatch:*Alarm*', 'cloudwatch:*TagsForResource', 'cloudwatch:TagResource',
+                     'cloudwatch:UntagResource', 'logs:*', 'amplify:*', 'kms:DescribeKey',
+                     'lambda:*EventSourceMapping*', 'lambda:ListTags', 'lambda:TagResource', 'lambda:UntagResource',
+                     'sns:ListSubscriptionsByTopic', 'ses:*EmailIdentity*', 'ses:TagResource']
+            Resource: '*'
+            Condition: {StringEquals: {'aws:RequestedRegion': !Ref AWS::Region}}
+          - Sid: PhotoBucket
+            Effect: Allow
+            Action: 's3:*'
+            Resource: !Sub 'arn:aws:s3:::onward-${Environment}-delivery-photos-${AWS::AccountId}'
+          - Sid: NestedTemplatesAndCode
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${ArtifactsBucket.Arn}/*'
+
+  IdentityAndAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Cognito, function roles and policies, nested stacks and the Google secret of the doorstep stacks'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: Cognito
+            Effect: Allow
+            Action: 'cognito-idp:*'
+            Resource: '*'
+            Condition: {StringEquals: {'aws:RequestedRegion': !Ref AWS::Region}}
+          - Sid: NestedStacks
+            Effect: Allow
+            Action: 'cloudformation:*'
+            Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/onward-${Environment}-doorstep*/*'
+          - Sid: TransformsInNestedStacks
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:aws:transform/*'
+          - Sid: FunctionRoles # CloudFormation names them <stack>-<logical id>-<random>
+            Effect: Allow
+            Action: [iam:CreateRole, iam:DeleteRole, iam:GetRole, iam:TagRole, iam:UntagRole, iam:UpdateRole*,
+                     iam:AttachRolePolicy, iam:DetachRolePolicy, iam:ListAttachedRolePolicies, iam:ListRolePolicies,
+                     iam:GetRolePolicy]
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/onward-${Environment}-doorstep-*'
+          - Sid: PassFunctionRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/onward-${Environment}-doorstep-*'
+            Condition: {StringEquals: {'iam:PassedToService': [lambda.amazonaws.com, codedeploy.amazonaws.com]}}
+          - Sid: ManagedPoliciesOfTheStacks
+            Effect: Allow
+            Action: [iam:CreatePolicy, iam:DeletePolicy, iam:GetPolicy*, iam:ListPolicyVersions, iam:CreatePolicyVersion,
+                     iam:DeletePolicyVersion, iam:ListEntitiesForPolicy, iam:TagPolicy]
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:policy/onward-${Environment}-doorstep-*'
+          - Sid: GoogleClientSecret # read only to resolve the {{resolve:secretsmanager}} reference
+            Effect: Allow
+            Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+            Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:onward/${Environment}/*'
+
+Outputs:
+  PipelineRoleArn: {Description: 'GitHub environment secret PIPELINE_ROLE_ARN', Value: !GetAtt PipelineRole.Arn}
+  ExecutionRoleArn: {Description: 'GitHub environment variable CFN_EXECUTION_ROLE_ARN', Value: !GetAtt ExecutionRole.Arn}
+  ArtifactsBucketName: {Description: 'GitHub environment variable ARTIFACTS_BUCKET', Value: !Ref ArtifactsBucket}

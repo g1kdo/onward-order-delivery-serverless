@@ -1,0 +1,33 @@
+# SAM CLI settings per environment. The pipeline runs `sam deploy --config-env test` (or prod)
+# and adds the bucket and parameter values from GitHub; nothing here is secret.
+version = 0.1
+
+[default.global.parameters]
+beta_features = false
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+# test: deployed, eu-west-1 (Ireland)
+[test.deploy.parameters]
+stack_name = "onward-test-doorstep"
+region = "eu-west-1"
+s3_prefix = "onward-test-doorstep"
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+confirm_changeset = false
+fail_on_empty_changeset = false
+tags = "Project=\"onward\" Owner=\"Katy Great Adonaï\" Environment=\"test\""
+
+# prod: same template in a second Region, eu-central-1 (Frankfurt); proven deployable, not run for this lab
+[prod.deploy.parameters]
+stack_name = "onward-prod-doorstep"
+region = "eu-central-1"
+s3_prefix = "onward-prod-doorstep"
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+confirm_changeset = false
+fail_on_empty_changeset = false
+tags = "Project=\"onward\" Owner=\"Katy Great Adonaï\" Environment=\"prod\""

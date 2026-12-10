@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Customer notifications: one SES email to the customer when their order is delivered'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  SenderEmail: {Type: String, Description: 'From address; SES emails it a verification link once'}
+  UserPoolId: {Type: String}
+  UserPoolArn: {Type: String}
+  EventBusName: {Type: String}
+  OpsTopicArn: {Type: String}
+  DeploymentType: {Type: String}
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 30
+    Tracing: Active
+    CodeUri: .
+    AutoPublishAlias: live
+    SnapStart: {ApplyOn: PublishedVersions}
+    DeploymentPreference: {Type: !Ref DeploymentType}
+    LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+
+Resources:
+  SenderIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties: {EmailIdentity: !Ref SenderEmail}
+
+  # Holds order -> customer ID (no email, no name) and the idempotency records (orderId#OrderDelivered)
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'onward-${Environment}-customer-alerts'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expiration, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  NotifyCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-notify-customer'
+      Description: 'OrderPlaced -> remember owner; OrderDelivered -> one SES email to that customer'
+      Handler: com.onward.notifications.NotifyCustomer::handleRequest
+      Environment:
+        Variables:
+          POWERTOOLS_SERVICE_NAME: customer-notifications
+          ALERTS_TABLE: !Ref AlertsTable
+          USER_POOL_ID: !Ref UserPoolId
+          SENDER_EMAIL: !Ref SenderEmail
+          DEAD_LETTER_QUEUE_URL: !GetAtt OrderEventsSubscription.Outputs.DeadLetterQueueUrl
+          JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+      Policies: [!Ref NotifyCustomerPolicy]
+      Events:
+        OrderEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderEventsSubscription.Outputs.QueueArn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig: {MaximumConcurrency: 5}
+
+  OrderEventsSubscription:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/events/subscription.yaml
+      Parameters: {Name: !Sub 'onward-${Environment}-customers-order-events', EventBusName: !Ref EventBusName,
+                   Source: 'onward.orders,onward.deliveries', DetailType: 'OrderPlaced,OrderDelivered',
+                   OpsTopicArn: !Ref OpsTopicArn}
+
+  NotifyCustomerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Customer notifications: own table, look up one user''s email, send through SES, park malformed messages'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+            Resource: !GetAtt AlertsTable.Arn
+          - {Effect: Allow, Action: cognito-idp:ListUsers, Resource: !Ref UserPoolArn}
+          - Effect: Allow # in the sandbox SES also checks the recipient's verified identity
+            Action: ses:SendEmail
+            Resource: !Sub 'arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*'
+            Condition: {StringEquals: {'ses:FromAddress': !Ref SenderEmail}}
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt OrderEventsSubscription.Outputs.DeadLetterQueueArn}
+
+Outputs:
+  AlertsTableName: {Value: !Ref AlertsTable}

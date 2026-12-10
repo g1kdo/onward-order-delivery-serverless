@@ -1,0 +1,42 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Onward Logistics - Delivery photos bucket: private, TLS only, browser uploads with presigned multipart URLs'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  AppUrl: {Type: String, Description: 'Only this origin may PUT parts from a browser'}
+
+Resources:
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'onward-${Environment}-delivery-photos-${AWS::AccountId}'
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]} # no ACLs at all
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}, BucketKeyEnabled: true}]
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: abort-unfinished-uploads, Status: Enabled, AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}}
+          - {Id: expire-replaced-versions, Status: Enabled, NoncurrentVersionExpiration: {NoncurrentDays: 30}}
+      CorsConfiguration:
+        CorsRules: # the browser must read each part's ETag to complete the upload
+          - {AllowedOrigins: [!Ref AppUrl], AllowedMethods: [PUT], AllowedHeaders: ['*'], ExposedHeaders: [ETag], MaxAge: 600}
+
+  PhotoBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PhotoBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt PhotoBucket.Arn, !Sub '${PhotoBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+Outputs:
+  BucketName: {Value: !Ref PhotoBucket}
+  BucketArn: {Value: !GetAtt PhotoBucket.Arn}

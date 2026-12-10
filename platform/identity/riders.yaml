@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Seeded riders: keeps Cognito rider accounts and their email alerts in step with RiderEmails'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  RiderEmails: {Type: CommaDelimitedList}
+  UserPoolId: {Type: String}
+  UserPoolArn: {Type: String}
+  RidersTopicArn: {Type: String}
+
+Resources:
+  # Runs only when this stack changes (not on the request path), so no SnapStart, alias or traffic shifting
+  SeedRidersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-seed-riders'
+      Description: 'Custom resource: create/enable riders, add them to the riders group, subscribe them to rider alerts'
+      CodeUri: .
+      Handler: com.onward.identity.SeedRiders::handleRequest
+      Runtime: java21
+      Architectures: [arm64]
+      MemorySize: 1024
+      Timeout: 120
+      Tracing: Active
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Environment:
+        Variables:
+          POWERTOOLS_SERVICE_NAME: seed-riders
+          JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+      Policies: [!Ref SeedRidersPolicy]
+
+  Riders:
+    Type: Custom::Riders
+    Properties:
+      ServiceToken: !GetAtt SeedRidersFunction.Arn
+      UserPoolId: !Ref UserPoolId
+      RidersTopicArn: !Ref RidersTopicArn
+      RiderEmails: !Ref RiderEmails
+
+  SeedRidersPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Seed riders: manage rider users and group membership in this pool, manage rider alert subscriptions'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminEnableUser, cognito-idp:AdminDisableUser,
+                     cognito-idp:AdminAddUserToGroup, cognito-idp:AdminRemoveUserFromGroup]
+            Resource: !Ref UserPoolArn
+          - Effect: Allow
+            Action: [sns:Subscribe, sns:ListSubscriptionsByTopic]
+            Resource: !Ref RidersTopicArn
+          - Effect: Allow
+            Action: sns:Unsubscribe
+            Resource: !Sub '${RidersTopicArn}:*'

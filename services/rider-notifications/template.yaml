@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Rider notifications: every rider gets one email per new order'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  EventBusName: {Type: String}
+  OpsTopicArn: {Type: String}
+  DeploymentType: {Type: String}
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 30
+    Tracing: Active
+    CodeUri: .
+    AutoPublishAlias: live
+    SnapStart: {ApplyOn: PublishedVersions}
+    DeploymentPreference: {Type: !Ref DeploymentType}
+    LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+
+Resources:
+  RidersTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'onward-${Environment}-rider-alerts'
+      DisplayName: Onward riders
+      KmsMasterKeyId: alias/aws/sns
+
+  # Idempotency records (orderId#OrderPlaced): a retried or replayed event never emails riders twice
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'onward-${Environment}-rider-alerts'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expiration, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  NotifyRidersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-notify-riders'
+      Description: 'OrderPlaced -> one SNS publish to all riders'
+      Handler: com.onward.notifications.NotifyRiders::handleRequest
+      Environment:
+        Variables:
+          POWERTOOLS_SERVICE_NAME: rider-notifications
+          RIDERS_TOPIC_ARN: !Ref RidersTopic
+          IDEMPOTENCY_TABLE: !Ref AlertsTable
+          DEAD_LETTER_QUEUE_URL: !GetAtt OrderPlacedSubscription.Outputs.DeadLetterQueueUrl
+          JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+      Policies: [!Ref NotifyRidersPolicy]
+      Events:
+        OrderPlaced:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderPlacedSubscription.Outputs.QueueArn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig: {MaximumConcurrency: 5}
+
+  OrderPlacedSubscription:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/events/subscription.yaml
+      Parameters: {Name: !Sub 'onward-${Environment}-riders-order-placed', EventBusName: !Ref EventBusName,
+                   Source: onward.orders, DetailType: OrderPlaced, OpsTopicArn: !Ref OpsTopicArn}
+
+  NotifyRidersPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Rider notifications: publish to the riders topic, keep idempotency records, park malformed messages'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: sns:Publish, Resource: !Ref RidersTopic}
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+            Resource: !GetAtt AlertsTable.Arn
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt OrderPlacedSubscription.Outputs.DeadLetterQueueArn}
+
+Outputs:
+  RidersTopicArn: {Description: 'Root template subscribes each seeded rider', Value: !Ref RidersTopic}

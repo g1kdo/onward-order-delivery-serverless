@@ -1,0 +1,66 @@
+name: deploy
+
+# One stage of the pipeline. Runs in a GitHub environment (test or prod), whose secrets and variables hold the
+# role, bucket and parameter values for that Region. The OIDC token is only accepted for that environment.
+on:
+  workflow_call:
+    inputs:
+      environment: {type: string, required: true}
+      deployment-type: {type: string, required: true}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      STACK_NAME: onward-${{ inputs.environment }}-doorstep
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: sam-build, path: build-output}
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+
+      - name: Get short-lived AWS credentials (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.PIPELINE_ROLE_ARN }}
+          role-session-name: onward-${{ inputs.environment }}-doorstep-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Values come in through env, never pasted into the script, so they cannot inject shell code.
+      # CloudFormation runs as the execution role; this job's role can only pass that role and upload artifacts.
+      - name: Deploy the root stack (CodeDeploy shifts traffic for every function)
+        env:
+          RIDER_EMAILS: ${{ secrets.RIDER_EMAILS }}
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          OPS_EMAIL: ${{ secrets.OPS_EMAIL }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_SECRET_NAME: ${{ vars.GOOGLE_SECRET_NAME }}
+          ARTIFACTS_BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+          CFN_ROLE_ARN: ${{ vars.CFN_EXECUTION_ROLE_ARN }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          DEPLOYMENT_TYPE: ${{ inputs.deployment-type }}
+        run: |
+          PARAMS=("Environment=$ENVIRONMENT" "DeploymentType=$DEPLOYMENT_TYPE" "SesSandbox=true"
+                  "RiderEmails=$RIDER_EMAILS" "SenderEmail=$SENDER_EMAIL")
+          # Optional values are only passed when set, so the template defaults apply otherwise
+          [ -n "$OPS_EMAIL" ] && PARAMS+=("OpsEmail=$OPS_EMAIL")
+          [ -n "$GOOGLE_CLIENT_ID" ] && PARAMS+=("GoogleClientId=$GOOGLE_CLIENT_ID" "GoogleSecretName=$GOOGLE_SECRET_NAME")
+          sam deploy \
+            --template-file build-output/template.yaml \
+            --config-env "$ENVIRONMENT" \
+            --s3-bucket "$ARTIFACTS_BUCKET" \
+            --role-arn "$CFN_ROLE_ARN" \
+            --no-progressbar \
+            --parameter-overrides "${PARAMS[@]}"
+
+      - name: Publish the web app to Amplify
+        run: bash scripts/publish-web.sh "$STACK_NAME" "$AWS_REGION"
+
+      - name: Summary
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='AppUrl'].OutputValue" --output text)
+          echo "Deployed ${GITHUB_SHA::7} to $STACK_NAME ($AWS_REGION): $URL" >> "$GITHUB_STEP_SUMMARY"

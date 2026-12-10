@@ -1,0 +1,47 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Onward Logistics - Web app hosting: Amplify app with no Git connection (no access token); the pipeline uploads each build'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+
+Resources:
+  WebApp:
+    Type: AWS::Amplify::App
+    Properties:
+      Name: !Sub 'onward-${Environment}-web'
+      Description: 'Customer and rider web app (static, deployed by GitHub Actions with create-deployment)'
+      Platform: WEB
+      CustomHeaders: !Sub |
+        customHeaders:
+          - pattern: '**'
+            headers:
+              - key: Strict-Transport-Security
+                value: max-age=31536000; includeSubDomains
+              - key: X-Content-Type-Options
+                value: nosniff
+              - key: X-Frame-Options
+                value: DENY
+              - key: Referrer-Policy
+                value: no-referrer
+              - key: Content-Security-Policy
+                value: "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://*.execute-api.${AWS::Region}.amazonaws.com https://*.auth.${AWS::Region}.amazoncognito.com https://*.s3.${AWS::Region}.amazonaws.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+          - pattern: 'config.json'
+            headers:
+              - key: Cache-Control
+                value: no-store
+
+  MainBranch:
+    Type: AWS::Amplify::Branch
+    Properties:
+      AppId: !GetAtt WebApp.AppId
+      BranchName: main
+      Stage: !If [IsProd, PRODUCTION, DEVELOPMENT]
+      EnableAutoBuild: false
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Outputs:
+  AppId: {Value: !GetAtt WebApp.AppId}
+  BranchName: {Value: !GetAtt MainBranch.BranchName}
+  AppUrl: {Value: !Sub 'https://main.${WebApp.DefaultDomain}'}

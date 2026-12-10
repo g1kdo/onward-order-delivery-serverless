@@ -1,0 +1,125 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - From order to doorstep (root): web app, identity, API, event bus and four independent services'
+
+# Deployed only by the GitHub Actions pipeline (sam deploy --config-env test|prod); never created by hand.
+# Each child is a nested stack; services never call each other, they share only the bus and the API.
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  RiderEmails: {Type: CommaDelimitedList, Description: 'Seeded riders (Cognito users + SNS email subscriptions)'}
+  SenderEmail: {Type: String, Description: 'SES From address for the delivered email'}
+  OpsEmail: {Type: String, Default: '', Description: 'Receives alarm emails'}
+  GoogleClientId: {Type: String, Default: '', Description: 'Empty = email sign-in only'}
+  GoogleSecretName: {Type: String, Default: '', Description: 'Secrets Manager secret with {"client_secret": "..."}'}
+  SesSandbox: {Type: String, Default: 'true', AllowedValues: ['true', 'false']}
+  DeploymentType: {Type: String, Default: AllAtOnce, Description: 'CodeDeploy traffic shifting for every function',
+                   AllowedValues: [AllAtOnce, Canary10Percent5Minutes, Linear10PercentEvery1Minute]}
+
+Resources:
+  Web:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: web/template.yaml
+      Parameters: {Environment: !Ref Environment}
+
+  Identity:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: platform/identity/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        AppUrl: !GetAtt Web.Outputs.AppUrl
+        GoogleClientId: !Ref GoogleClientId
+        GoogleSecretName: !Ref GoogleSecretName
+        SesSandbox: !Ref SesSandbox
+        DeploymentType: !Ref DeploymentType
+
+  Events:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: platform/events/template.yaml
+      Parameters: {Environment: !Ref Environment, OpsEmail: !Ref OpsEmail}
+
+  Api:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: platform/api/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        AppUrl: !GetAtt Web.Outputs.AppUrl
+        Issuer: !GetAtt Identity.Outputs.Issuer
+        AppClientId: !GetAtt Identity.Outputs.AppClientId
+
+  Orders:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: services/orders/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        ApiId: !GetAtt Api.Outputs.ApiId
+        AuthorizerId: !GetAtt Api.Outputs.AuthorizerId
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        EventBusArn: !GetAtt Events.Outputs.EventBusArn
+        OpsTopicArn: !GetAtt Events.Outputs.OpsTopicArn
+        DeploymentType: !Ref DeploymentType
+
+  Deliveries:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: services/deliveries/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        AppUrl: !GetAtt Web.Outputs.AppUrl
+        ApiId: !GetAtt Api.Outputs.ApiId
+        AuthorizerId: !GetAtt Api.Outputs.AuthorizerId
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        EventBusArn: !GetAtt Events.Outputs.EventBusArn
+        OpsTopicArn: !GetAtt Events.Outputs.OpsTopicArn
+        DeploymentType: !Ref DeploymentType
+
+  RiderNotifications:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: services/rider-notifications/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        OpsTopicArn: !GetAtt Events.Outputs.OpsTopicArn
+        DeploymentType: !Ref DeploymentType
+
+  CustomerNotifications:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: services/customer-notifications/template.yaml
+      Parameters:
+        Environment: !Ref Environment
+        SenderEmail: !Ref SenderEmail
+        UserPoolId: !GetAtt Identity.Outputs.UserPoolId
+        UserPoolArn: !GetAtt Identity.Outputs.UserPoolArn
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        OpsTopicArn: !GetAtt Events.Outputs.OpsTopicArn
+        DeploymentType: !Ref DeploymentType
+
+  # Rider accounts and their email alerts, kept in step with RiderEmails (adds, re-enables and removes riders)
+  Riders:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: platform/identity/riders.yaml
+      Parameters:
+        Environment: !Ref Environment
+        RiderEmails: !Join [',', !Ref RiderEmails]
+        UserPoolId: !GetAtt Identity.Outputs.UserPoolId
+        UserPoolArn: !GetAtt Identity.Outputs.UserPoolArn
+        RidersTopicArn: !GetAtt RiderNotifications.Outputs.RidersTopicArn
+
+# Read by the pipeline to build the web app's config.json (none of these are secrets)
+Outputs:
+  AppUrl: {Value: !GetAtt Web.Outputs.AppUrl}
+  AppId: {Value: !GetAtt Web.Outputs.AppId}
+  BranchName: {Value: !GetAtt Web.Outputs.BranchName}
+  ApiUrl: {Value: !GetAtt Api.Outputs.ApiUrl}
+  UserPoolId: {Value: !GetAtt Identity.Outputs.UserPoolId}
+  AppClientId: {Value: !GetAtt Identity.Outputs.AppClientId}
+  LoginDomain: {Value: !GetAtt Identity.Outputs.LoginDomain}
+  Region: {Value: !Ref AWS::Region}

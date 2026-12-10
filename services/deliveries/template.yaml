@@ -1,0 +1,212 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: 'Onward Logistics - Deliveries: open deliveries for riders, photo upload straight to S3, announce OrderDelivered'
+
+Parameters:
+  Environment: {Type: String, AllowedValues: [test, prod]}
+  AppUrl: {Type: String}
+  ApiId: {Type: String}
+  AuthorizerId: {Type: String}
+  EventBusName: {Type: String}
+  EventBusArn: {Type: String}
+  OpsTopicArn: {Type: String}
+  DeploymentType: {Type: String}
+
+Globals:
+  Function:
+    Runtime: java21
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 15
+    Tracing: Active
+    CodeUri: .
+    AutoPublishAlias: live
+    SnapStart: {ApplyOn: PublishedVersions}
+    DeploymentPreference: {Type: !Ref DeploymentType, Alarms: [!Ref ApiErrorsAlarm]}
+    LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+    Environment:
+      Variables:
+        POWERTOOLS_SERVICE_NAME: deliveries
+        DELIVERIES_TABLE: !Ref DeliveriesTable
+        PHOTO_BUCKET: !GetAtt PhotoBucket.Outputs.BucketName
+        JAVA_TOOL_OPTIONS: '-XX:+TieredCompilation -XX:TieredStopAtLevel=1'
+
+Resources:
+  DeliveriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'onward-${Environment}-deliveries'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: orderId, AttributeType: S}
+        - {AttributeName: queue, AttributeType: S}
+        - {AttributeName: createdAt, AttributeType: S}
+      KeySchema: [{AttributeName: orderId, KeyType: HASH}]
+      GlobalSecondaryIndexes: # sparse: only OPEN deliveries carry 'queue'
+        - IndexName: open-deliveries
+          KeySchema: [{AttributeName: queue, KeyType: HASH}, {AttributeName: createdAt, KeyType: RANGE}]
+          Projection: {ProjectionType: INCLUDE, NonKeyAttributes: [items, address]}
+      StreamSpecification: {StreamViewType: NEW_AND_OLD_IMAGES}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  PhotoBucket:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: photo-bucket.yaml
+      Parameters: {Environment: !Ref Environment, AppUrl: !Ref AppUrl}
+
+  # ---------- HTTP routes (riders only) ----------
+  ListOpenDeliveriesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-list-open-deliveries'
+      Description: 'GET /deliveries: open deliveries, no customer identity'
+      Handler: com.onward.deliveries.ListOpenDeliveries::handleRequest
+      Policies: [!Ref RiderApiPolicy]
+
+  StartPhotoUploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-start-photo-upload'
+      Description: 'POST /deliveries/{orderId}/photo-upload: presigned multipart URLs'
+      Handler: com.onward.deliveries.StartPhotoUpload::handleRequest
+      Policies: [!Ref RiderApiPolicy]
+
+  CompleteDeliveryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-complete-delivery'
+      Description: 'POST /deliveries/{orderId}/complete: finish upload, check photo, mark DELIVERED'
+      Handler: com.onward.deliveries.CompleteDelivery::handleRequest
+      Policies: [!Ref RiderApiPolicy]
+
+  ListOpenDeliveriesRoute:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/api/route.yaml
+      Parameters: {ApiId: !Ref ApiId, AuthorizerId: !Ref AuthorizerId, Method: GET, Path: /deliveries,
+                   Scope: onward/rider, FunctionAliasArn: !Ref ListOpenDeliveriesFunction.Alias}
+
+  StartPhotoUploadRoute:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/api/route.yaml
+      Parameters: {ApiId: !Ref ApiId, AuthorizerId: !Ref AuthorizerId, Method: POST, Path: '/deliveries/{orderId}/photo-upload',
+                   PermissionPath: /deliveries/*/photo-upload, Scope: onward/rider,
+                   FunctionAliasArn: !Ref StartPhotoUploadFunction.Alias}
+
+  CompleteDeliveryRoute:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/api/route.yaml
+      Parameters: {ApiId: !Ref ApiId, AuthorizerId: !Ref AuthorizerId, Method: POST, Path: '/deliveries/{orderId}/complete',
+                   PermissionPath: /deliveries/*/complete, Scope: onward/rider,
+                   FunctionAliasArn: !Ref CompleteDeliveryFunction.Alias}
+
+  # ---------- Reacting to new orders, announcing deliveries ----------
+  CreateDeliveryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-create-delivery'
+      Description: 'OrderPlaced -> OPEN delivery'
+      Handler: com.onward.deliveries.CreateDelivery::handleRequest
+      Timeout: 30
+      Environment: {Variables: {DEAD_LETTER_QUEUE_URL: !GetAtt OrderPlacedSubscription.Outputs.DeadLetterQueueUrl}}
+      Policies: [!Ref ConsumerPolicy]
+      Events:
+        OrderPlaced:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderPlacedSubscription.Outputs.QueueArn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig: {MaximumConcurrency: 5}
+
+  OrderPlacedSubscription:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/events/subscription.yaml
+      Parameters: {Name: !Sub 'onward-${Environment}-deliveries-order-placed', EventBusName: !Ref EventBusName,
+                   Source: onward.orders, DetailType: OrderPlaced, OpsTopicArn: !Ref OpsTopicArn}
+
+  DeliveriesEventRelayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'onward-${Environment}-deliveries-event-relay'
+      Description: 'Deliveries stream -> OrderDelivered on the bus'
+      Handler: com.onward.deliveries.DeliveriesEventRelay::handleRequest
+      Environment: {Variables: {EVENT_BUS_NAME: !Ref EventBusName}}
+      Policies: [!Ref RelayPolicy]
+      Events:
+        Completed:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt DeliveriesTable.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 25
+            MaximumRetryAttempts: 10
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            FilterCriteria: {Filters: [{Pattern: '{"eventName": ["MODIFY"], "dynamodb": {"NewImage": {"status": {"S": ["DELIVERED"]}}, "OldImage": {"status": {"S": ["OPEN"]}}}}'}]}
+            DestinationConfig: {OnFailure: {Destination: !GetAtt RelayDeadLetter.Outputs.DeadLetterQueueArn}}
+
+  RelayDeadLetter:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ../../platform/events/relay-dlq.yaml
+      Parameters: {Name: !Sub 'onward-${Environment}-deliveries-relay', OpsTopicArn: !Ref OpsTopicArn}
+
+  # ---------- Permissions (managed policies only) ----------
+  RiderApiPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Rider API: read and complete deliveries, multipart photo upload under deliveries/'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:UpdateItem]
+            Resource: [!GetAtt DeliveriesTable.Arn, !Sub '${DeliveriesTable.Arn}/index/open-deliveries']
+          - Effect: Allow # PutObject covers create/upload-part/complete multipart; GetObject covers HEAD
+            Action: [s3:PutObject, s3:GetObject, s3:DeleteObject, s3:AbortMultipartUpload]
+            Resource: !Sub '${PhotoBucket.Outputs.BucketArn}/deliveries/*'
+
+  ConsumerPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Deliveries consumer: create deliveries, park malformed messages'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: dynamodb:PutItem, Resource: !GetAtt DeliveriesTable.Arn}
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt OrderPlacedSubscription.Outputs.DeadLetterQueueArn}
+
+  RelayPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Deliveries relay: publish to the bus, park failed records'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: events:PutEvents, Resource: !Ref EventBusArn}
+          - {Effect: Allow, Action: sqs:SendMessage, Resource: !GetAtt RelayDeadLetter.Outputs.DeadLetterQueueArn}
+
+  # ---------- Alarms ----------
+  ApiErrorsAlarm: # also rolls back a CodeDeploy release that raises errors
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'onward-${Environment}-deliveries-api-errors'
+      Metrics:
+        - {Id: total, Expression: 'SUM([e1, e2, e3])', ReturnData: true}
+        - {Id: e1, ReturnData: false, MetricStat: {Stat: Sum, Period: 60, Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Sub 'onward-${Environment}-list-open-deliveries'}]}}}
+        - {Id: e2, ReturnData: false, MetricStat: {Stat: Sum, Period: 60, Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Sub 'onward-${Environment}-start-photo-upload'}]}}}
+        - {Id: e3, ReturnData: false, MetricStat: {Stat: Sum, Period: 60, Metric: {Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{Name: FunctionName, Value: !Sub 'onward-${Environment}-complete-delivery'}]}}}
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopicArn]
+
+Outputs:
+  PhotoBucketName: {Value: !GetAtt PhotoBucket.Outputs.BucketName}

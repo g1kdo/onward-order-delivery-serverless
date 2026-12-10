@@ -1,0 +1,75 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Onward Logistics - One consumer''s subscription: bus rule -> its own queue -> DLQ, with an alarm (reused by every consumer)'
+
+Parameters:
+  Name: {Type: String, Description: 'e.g. onward-test-orders-delivered'}
+  EventBusName: {Type: String}
+  Source: {Type: CommaDelimitedList, Description: 'Event sources this consumer needs'}
+  DetailType: {Type: CommaDelimitedList, Description: 'Event types this consumer needs'}
+  OpsTopicArn: {Type: String}
+  VisibilityTimeout: {Type: Number, Default: 180, Description: '6x the consumer function timeout'}
+
+Resources:
+  # Holds this consumer's work while it is broken or slow; nothing else shares it
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${Name}-queue'
+      VisibilityTimeout: !Ref VisibilityTimeout
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn, maxReceiveCount: 5}
+
+  # Messages that failed 5 times, or were malformed (with a failureReason attribute)
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${Name}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  Rule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${Name}-rule'
+      EventBusName: !Ref EventBusName
+      EventPattern: {source: !Ref Source, detail-type: !Ref DetailType}
+      Targets:
+        - Id: queue
+          Arn: !GetAtt Queue.Arn
+          RetryPolicy: {MaximumRetryAttempts: 185, MaximumEventAgeInSeconds: 86400}
+
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref Queue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OnlyThisRule
+            Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+            Condition: {ArnEquals: {'aws:SourceArn': !GetAtt Rule.Arn}}
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Name}-dlq-not-empty'
+      AlarmDescription: !Sub '${Name}: a message could not be processed; check failureReason, fix, then redrive'
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopicArn]
+
+Outputs:
+  QueueArn: {Value: !GetAtt Queue.Arn}
+  DeadLetterQueueArn: {Value: !GetAtt DeadLetterQueue.Arn}
+  DeadLetterQueueUrl: {Value: !Ref DeadLetterQueue}

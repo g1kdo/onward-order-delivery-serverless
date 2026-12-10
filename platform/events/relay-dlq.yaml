@@ -1,0 +1,34 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Onward Logistics - Dead-letter queue and alarm for one stream relay (reused by orders and deliveries)'
+
+Parameters:
+  Name: {Type: String, Description: 'e.g. onward-test-orders-relay'}
+  OpsTopicArn: {Type: String}
+
+Resources:
+  # A stream record the relay could not publish after 10 tries; the alarm tells someone to fix and redrive
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${Name}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${Name}-dlq-not-empty'
+      AlarmDescription: 'A saved change could not be announced on the bus; fix the relay, then redrive'
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopicArn]
+
+Outputs:
+  DeadLetterQueueArn: {Value: !GetAtt DeadLetterQueue.Arn}
