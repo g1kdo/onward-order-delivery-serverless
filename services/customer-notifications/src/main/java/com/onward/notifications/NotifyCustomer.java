@@ -84,7 +84,7 @@ public class NotifyCustomer implements RequestHandler<SQSEvent, SQSBatchResponse
             throw new IllegalStateException("Owner of order " + delivered.orderId() + " not known yet");
         }
         String messageId = email.send(owner.get("customerId").s(), delivered, owner.get("summary").s());
-        LOG.info("Customer emailed for delivered order {}", delivered.orderId());
+        LOG.info("Customer emailed for delivered order {} (SES message {})", delivered.orderId(), messageId);
         return messageId;
     }
 }
