@@ -62,7 +62,7 @@ Resources:
           - Sid: DoorstepStackChangeSets
             Effect: Allow
             Action: [cloudformation:CreateChangeSet, cloudformation:DescribeChangeSet, cloudformation:ExecuteChangeSet,
-                     cloudformation:DeleteChangeSet, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents,
+                     cloudformation:DeleteChangeSet, cloudformation:DeleteStack, cloudformation:DescribeStacks, cloudformation:DescribeStackEvents,
                      cloudformation:GetTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStackResources]
             Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/onward-${Environment}-doorstep/*'
           - Sid: SamTransforms
@@ -140,6 +140,11 @@ Resources:
             Effect: Allow
             Action: 'cloudformation:*'
             Resource: !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/onward-${Environment}-doorstep*/*'
+          - Sid: HandItselfToNestedStacks # CloudFormation creates every nested stack with this same role
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/service-role/onward-${Environment}-pipeline-doorstep-cfn-role'
+            Condition: {StringEquals: {'iam:PassedToService': cloudformation.amazonaws.com}}
           - Sid: TransformsInNestedStacks
             Effect: Allow
             Action: cloudformation:CreateChangeSet

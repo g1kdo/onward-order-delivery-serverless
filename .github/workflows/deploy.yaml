@@ -31,6 +31,16 @@ jobs:
           role-session-name: onward-${{ inputs.environment }}-doorstep-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # A first deploy that failed leaves an empty stack in ROLLBACK_COMPLETE, which can't be updated; remove it
+      - name: Clear a failed first attempt
+        run: |
+          STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].StackStatus' \
+            --output text 2>/dev/null || echo NONE)
+          if [ "$STATUS" = ROLLBACK_COMPLETE ]; then
+            aws cloudformation delete-stack --stack-name "$STACK_NAME"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+          fi
+
       # Values come in through env, never pasted into the script, so they cannot inject shell code.
       # CloudFormation runs as the execution role; this job's role can only pass that role and upload artifacts.
       - name: Deploy the root stack (CodeDeploy shifts traffic for every function)
