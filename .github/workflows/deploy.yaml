@@ -52,6 +52,7 @@ jobs:
           [ -n "$GOOGLE_CLIENT_ID" ] && PARAMS+=("GoogleClientId=$GOOGLE_CLIENT_ID" "GoogleSecretName=$GOOGLE_SECRET_NAME")
           sam deploy \
             --template-file build-output/template.yaml \
+            --config-file "$GITHUB_WORKSPACE/samconfig.toml" \
             --config-env "$ENVIRONMENT" \
             --s3-bucket "$ARTIFACTS_BUCKET" \
             --role-arn "$CFN_ROLE_ARN" \
