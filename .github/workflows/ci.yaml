@@ -1,0 +1,74 @@
+name: ci
+
+# Checks the code itself, with no AWS access: runs on every push and pull request.
+# The deploy pipeline (pipeline.yaml) only starts after this workflow passes on main.
+on:
+  push:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    name: Java unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21', cache: maven}
+      - name: Compile and run every unit test (validation, roles, photo rules, events, email escaping)
+        run: mvn -B verify
+      - name: Keep the test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: test-reports, path: '**/target/surefire-reports/*.xml', retention-days: 7}
+
+  templates:
+    name: Template lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/setup-sam@v2
+        with: {use-installer: true}
+      - name: sam validate --lint on every template (no AWS credentials needed)
+        run: |
+          for t in template.yaml bootstrap/*.yaml platform/*/*.yaml services/*/*.yaml web/template.yaml; do
+            echo "::group::$t"
+            sam validate --lint --template "$t" --region eu-west-1
+            echo "::endgroup::"
+          done
+
+  web-and-scripts:
+    name: Web app and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: JavaScript syntax check
+        run: for f in web/public/js/*.js; do node --check "$f"; done
+      - name: The site never renders data as HTML
+        run: |
+          if grep -nE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write' web/public/js/*.js; then
+            echo "::error::Use textContent instead of HTML rendering"; exit 1
+          fi
+      - name: Shell script check
+        run: shellcheck scripts/*.sh
+
+  secrets:
+    name: No secrets committed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Scan history for credentials
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -26,11 +26,17 @@ Each service has its own data store and talks to others only through events
 
 ## How a change ships
 
-`.github/workflows/pipeline.yaml`: **test** (`mvn verify`, `sam validate --lint`) → **build** (`sam build`) →
-**deploy-test** → **deploy-prod**. Each deploy job assumes an AWS role through GitHub OIDC (no stored keys),
-runs `sam deploy`, and publishes the site to Amplify with `scripts/publish-web.sh`.
-Every function is published as a version behind the `live` alias and shifted by **CodeDeploy**
-(`AllAtOnce` in test, `Canary10Percent5Minutes` in prod), rolling back if the service's error alarm fires.
+Two workflows, so no code reaches AWS until it has been checked:
+
+1. **ci** (`.github/workflows/ci.yaml`, every push and pull request, no AWS access): Java unit tests
+   (`mvn verify`), `sam validate --lint` on every template, JavaScript syntax and no-HTML-rendering checks,
+   `shellcheck`, and a gitleaks scan for committed secrets.
+2. **pipeline** (`.github/workflows/pipeline.yaml`): starts only when ci has passed on a push to `main`, then
+   **build** (`sam build`) → **deploy-test** → **deploy-prod**, always for the exact commit ci tested.
+   Each deploy job assumes an AWS role through GitHub OIDC (no stored keys), runs `sam deploy`, and publishes
+   the site to Amplify with `scripts/publish-web.sh`. Every function is published as a version behind the `live`
+   alias and shifted by **CodeDeploy** (`AllAtOnce` in test, `Canary10Percent5Minutes` in prod), rolling back if
+   the service's error alarm fires.
 
 ## One-time setup (done by the account owner)
 
